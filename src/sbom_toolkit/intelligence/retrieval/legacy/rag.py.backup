@@ -1,0 +1,883 @@
+import os
+import re
+import numpy as np
+from typing import List, Dict, Tuple, Any, Set, Optional
+from collections import defaultdict
+
+try:
+    from openai import OpenAI
+    OPENAI_AVAILABLE = True
+except ImportError:
+    OPENAI_AVAILABLE = False
+    OpenAI = None
+
+from ..prompts import get_rag_system_prompt, get_rag_user_prompt
+
+class RAGSystem:
+    """
+    A simple RAG (Retrieval-Augmented Generation) pipeline that demonstrates:
+    1. Document ingestion and embedding
+    2. Similarity search for retrieval
+    3. Context augmentation for generation
+    """
+
+    def __init__(self, api_key: Optional[str] = None, require_openai: bool = True):
+        """Initialize the RAG system with OpenAI client"""
+        self.documents: List[str] = []
+        self.embeddings: List[np.ndarray] = []
+        self.embedding_model = "text-embedding-3-small"
+        self.chat_model = "gpt-4o"
+        self.client: Optional[Any] = None
+
+        if not OPENAI_AVAILABLE:
+            if require_openai:
+                raise Exception("OpenAI package not installed. Install with: pip install openai")
+            else:
+                print("Warning: OpenAI not available. RAG system will work in KG-only mode")
+                return
+
+        try:
+            provided_key = api_key or os.getenv("OPENAI_API_KEY")
+            if provided_key and OpenAI is not None:
+                self.client = OpenAI(api_key=provided_key)
+            elif require_openai:
+                raise Exception("OpenAI API key required but not provided")
+        except Exception as e:
+            if require_openai:
+                print(f"Error initializing RAG system: {e}")
+                raise
+            else:
+                print(f"Warning: OpenAI client not initialized: {e}")
+                print("RAG system will work in KG-only mode")
+
+    def add_documents(self, documents: List[str]):
+        """Add documents to the RAG system."""
+        self.documents.extend(documents)
+
+    def generate_embeddings(self):
+        """Generate embeddings for all documents"""
+        if self.client is None:
+            raise Exception("OpenAI client not available. Cannot generate embeddings.")
+
+        print(f"Generating embeddings for {len(self.documents)} documents...")
+
+        try:
+            for i, doc in enumerate(self.documents):
+                try:
+                    response = self.client.embeddings.create(
+                        model=self.embedding_model,
+                        input=doc
+                    )
+                    embedding = response.data[0].embedding
+                    self.embeddings.append(np.array(embedding, dtype=np.float32))
+
+                    if (i + 1) % 10 == 0:
+                        print(f"  Generated {i + 1}/{len(self.documents)} embeddings")
+
+                except KeyboardInterrupt:
+                    print("\n")
+                    print(f"Embedding generation interrupted by user at document {i + 1}")
+                    print(f"Generated {len(self.embeddings)} embeddings before interruption")
+                    raise
+                except Exception as e:
+                    print(f"Warning: Could not generate embedding for document {i + 1}: {e}")
+                    continue
+
+            print(f"Generated {len(self.embeddings)} embeddings")
+
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:
+            print(f"Error in embedding generation: {e}")
+            raise
+
+    @staticmethod
+    def cosine_similarity(vec1: np.ndarray, vec2: np.ndarray) -> float:
+        """Calculate cosine similarity between two vectors
+
+        Args:
+            vec1: First vector
+            vec2: Second vector
+
+        Returns:
+            Cosine similarity score between -1 and 1
+        """
+        try:
+            vec1 = np.array(vec1, dtype=np.float32)
+            vec2 = np.array(vec2, dtype=np.float32)
+            return np.dot(vec1, vec2) / (np.linalg.norm(vec1) * np.linalg.norm(vec2))
+        except Exception as e:
+            print(f"Warning: Error calculating cosine similarity: {e}")
+            return 0.0
+
+    def retrieve_documents(self, query: str, top_k: int = 3) -> List[Tuple[str, float]]:
+        """Retrieve the most relevant documents for a query
+
+        Args:
+            query: The search query
+            top_k: Number of top documents to retrieve
+
+        Returns:
+            List of tuples containing (document, similarity_score)
+        """
+        if not self.documents:
+            return []
+
+        if self.client is None:
+            raise Exception("OpenAI client not available. Cannot retrieve documents.")
+
+        print(f"Generating query embedding for: '{query}'")
+
+        try:
+            # Generate embedding for the query
+            response = self.client.embeddings.create(
+                model=self.embedding_model,
+                input=query
+            )
+            query_embedding = np.array(response.data[0].embedding, dtype=np.float32)
+
+            # Calculate similarities with all documents
+            similarities = []
+            for i, doc_embedding in enumerate(self.embeddings):
+                similarity = self.cosine_similarity(query_embedding, doc_embedding)
+                similarities.append((self.documents[i], similarity))
+
+            # Sort by similarity (highest first) and return top_k
+            similarities.sort(key=lambda x: x[1], reverse=True)
+            retrieved = similarities[:top_k]
+
+            print(f"Retrieved {len(retrieved)} most relevant documents")
+            for i, (doc, score) in enumerate(retrieved):
+                print(f"  {i+1}. Similarity: {score:.3f} - {doc[:100]}...")
+
+            return retrieved
+
+        except KeyboardInterrupt:
+            print("\n")
+            print("Document retrieval interrupted by user")
+            raise
+        except Exception as e:
+            print(f"Error retrieving documents: {e}")
+            return []
+
+    def generate_response(self, query: str, context_docs: List[str], output_file: Optional[str] = None) -> str:
+        """Generate a response using the query and retrieved context
+
+        Args:
+            query: The user's question
+            context_docs: List of relevant documents for context
+            output_file: Optional path to markdown file for streaming output
+
+        Returns:
+            Generated response from the LLM
+        """
+        if self.client is None:
+            return "OpenAI client not available. Cannot generate response."
+
+        # Prepare the context from retrieved documents
+        context = "\n\n".join([f"Document {i+1}: {doc}" for i, doc in enumerate(context_docs)])
+
+        # Knowledge Graph Integration
+        kg_context = ""
+        if hasattr(self, 'kg_nodes') and hasattr(self, 'kg_edges'):
+            # Extract entities from the query
+            entities = self.extract_entities(query)
+
+            # Build KG context based on extracted entities
+            kg_info = []
+
+            # Process CVEs
+            for cve_id in entities.get("CVE", set()):
+                if cve_id in self.kg_nodes:
+                    cve_node = self.kg_nodes[cve_id]
+                    kg_info.append(f"CVE {cve_id}: {cve_node.get('summary', '')}")
+
+                    # Find attack paths from this CVE
+                    attack_paths = self.find_attack_paths(cve_id, max_depth=2)
+                    if attack_paths:
+                        kg_info.append(f"Attack paths for {cve_id}: {len(attack_paths)} potential paths found")
+
+            # Process components
+            for component in entities.get("components", set()):
+                # Find matching component/version nodes
+                matching_nodes = []
+                for node_id, node in self.kg_nodes.items():
+                    if component.lower() in node.get("name", "").lower() or component.lower() in node_id.lower():
+                        matching_nodes.append((node_id, node))
+
+                for node_id, node in matching_nodes[:3]:  # Limit to top 3 matches
+                    node_type = node.get("type", "")
+                    if node_type in ["Component", "Version"]:
+                        # Get blast radius for this component
+                        blast_radius = self.calculate_blast_radius(node_id)
+                        kg_info.append(f"Component {node.get('name', node_id)}: {blast_radius.get('total_dependents', 0)} dependents, risk score: {blast_radius.get('risk_score', 0):.2f}")
+
+                        # Find related vulnerabilities
+                        related = self.find_related_nodes(node_id, ["HAS_VULNERABILITY"], max_hops=1)
+                        vuln_count = len(related.get("HAS_VULNERABILITY", []))
+                        if vuln_count > 0:
+                            kg_info.append(f"  - {vuln_count} vulnerabilities found for {node.get('name', node_id)}")
+
+            # Process CWEs and CAPECs
+            for cwe_id in entities.get("CWE", set()):
+                if cwe_id in self.kg_nodes:
+                    cwe_node = self.kg_nodes[cwe_id]
+                    kg_info.append(f"CWE {cwe_id}: {cwe_node.get('name', '')} - {cwe_node.get('description', '')[:100]}...")
+
+            for capec_id in entities.get("CAPEC", set()):
+                if capec_id in self.kg_nodes:
+                    capec_node = self.kg_nodes[capec_id]
+                    kg_info.append(f"CAPEC {capec_id}: {capec_node.get('name', '')} - {capec_node.get('description', '')[:100]}...")
+
+            if kg_info:
+                kg_context = "\n\nKnowledge Graph Analysis:\n" + "\n".join(f"- {info}" for info in kg_info[:10]) + "\n"
+            else:
+                kg_context = "\n\nKnowledge Graph Available: System has access to cybersecurity knowledge graph but no specific matches found for query entities.\n"
+
+        # Get prompts from centralized management
+        system_prompt = get_rag_system_prompt()
+        user_prompt = get_rag_user_prompt(context, kg_context, query)
+
+        print("Generating response with GPT...")
+
+        # Initialize markdown file if specified
+        markdown_file = None
+        if output_file:
+            try:
+                # Create directory if it doesn't exist
+                output_dir = os.path.dirname(output_file)
+                if output_dir:  # Only create directory if path contains one
+                    os.makedirs(output_dir, exist_ok=True)
+                markdown_file = open(output_file, 'w', encoding='utf-8')
+                # Write markdown header
+                markdown_file.write("# Security Analysis\n\n")
+                markdown_file.write(f"**Query:** {query}\n\n")
+                markdown_file.write(f"**Generated:** {__import__('datetime').datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n")
+                markdown_file.write("## Analysis\n\n")
+                markdown_file.flush()
+                print(f"Streaming output to: {output_file}")
+            except Exception as e:
+                print(f"Warning: Could not create markdown file {output_file}: {e}")
+                markdown_file = None
+
+        try:
+            # Generate response using OpenAI
+            response = self.client.chat.completions.create(
+                model=self.chat_model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt}
+                ],
+                temperature=0.7,
+                max_tokens=1000,
+                stream=True
+            )
+
+            # Collect response from stream
+            full_response = ""
+            for chunk in response:
+                try:
+                    if chunk.choices[0].delta.content:
+                        content = chunk.choices[0].delta.content
+                        full_response += content
+                        print(content, end="", flush=True)
+
+                        # Stream to markdown file if available
+                        if markdown_file:
+                            markdown_file.write(content)
+                            markdown_file.flush()
+
+                except KeyboardInterrupt:
+                    print("\n")
+                    print("Response generation interrupted by user")
+                    print(f"Partial response generated: {len(full_response)} characters")
+
+                    # Close markdown file with interruption note
+                    if markdown_file:
+                        markdown_file.write("\n\n---\n*[Response interrupted by user]*")
+                        markdown_file.close()
+
+                    return full_response + "\n\n[Response interrupted by user]"
+
+            # Finalize markdown file
+            if markdown_file:
+                markdown_file.write("\n\n## Context Documents\n\n")
+                for i, doc in enumerate(context_docs):
+                    markdown_file.write(f"### Document {i+1}\n\n")
+                    markdown_file.write(f"```\n{doc[:500]}{'...' if len(doc) > 500 else ''}\n```\n\n")
+                markdown_file.close()
+                print(f"\nComplete output saved to: {output_file}")
+
+            return full_response
+
+        except KeyboardInterrupt:
+            print("\n")
+            print("Response generation interrupted by user")
+            if markdown_file:
+                markdown_file.write("\n\n---\n*[Response interrupted by user]*")
+                markdown_file.close()
+            raise
+        except Exception as e:
+            print(f"Error generating response: {e}")
+            if markdown_file:
+                markdown_file.write(f"\n\n---\n*Error: {e}*")
+                markdown_file.close()
+            return f"Sorry, I encountered an error while generating the response: {e}"
+        finally:
+            # Ensure file is closed if still open
+            if markdown_file and not markdown_file.closed:
+                markdown_file.close()
+
+    def query_knowledge_graph(self, question: str) -> Dict[str, Any]:
+        """Query the knowledge graph directly for structured information.
+
+        Args:
+            question: The user's question
+
+        Returns:
+            Dictionary containing structured KG query results
+        """
+        if not hasattr(self, 'kg_nodes'):
+            return {"error": "Knowledge graph not loaded"}
+
+        # Extract entities from the question
+        entities = self.extract_entities(question)
+
+        results = {
+            "entities_found": entities,
+            "structured_data": {},
+            "graph_analysis": {}
+        }
+
+        # Process different types of questions
+        question_lower = question.lower()
+
+        # General vulnerability analysis (when no specific components but vulnerability-related query)
+        if any(word in question_lower for word in ["vulnerable", "vulnerabilities", "vuln", "vulns", "cve", "security", "exploit", "attack", "risk", "dangerous", "issues", "problems"]):
+            # If no specific components found, analyze all vulnerable components
+            if not entities.get("components"):
+                vulnerable_components = {}
+
+                # Find all vulnerable version nodes
+                for node_id, node in self.kg_nodes_by_type.get("Version", {}).items():
+                    vuln_count = node.get("vulnerability_count", 0)
+                    is_vulnerable = node.get("is_vulnerable", False)
+
+                    if vuln_count > 0 or is_vulnerable:
+                        # Extract component name from version ID
+                        component_name = node.get("component_id", node_id.split("@")[0] if "@" in node_id else node_id)
+
+                        if component_name not in vulnerable_components:
+                            vulnerable_components[component_name] = {
+                                "vulnerabilities": 0,
+                                "max_cvss_score": 0.0,
+                                "vulnerable_versions": []
+                            }
+
+                        vulnerable_components[component_name]["vulnerabilities"] += vuln_count
+                        vulnerable_components[component_name]["max_cvss_score"] = max(
+                            vulnerable_components[component_name]["max_cvss_score"],
+                            node.get("max_cvss_score", 0)
+                        )
+                        vulnerable_components[component_name]["vulnerable_versions"].append({
+                            "version_id": node_id,
+                            "vulnerabilities": vuln_count,
+                            "cvss_score": node.get("max_cvss_score", 0)
+                        })
+
+                if vulnerable_components:
+                    results["structured_data"]["vulnerable_components"] = vulnerable_components
+
+        # Component vulnerability analysis (for specific components)
+        if entities.get("components") and any(word in question_lower for word in ["vulnerable", "vulnerabilities", "vuln", "vulns", "cve", "security", "exploit", "attack"]):
+            component_vulns = {}
+            for component in entities.get("components", set()):
+                # Find matching nodes (both Component and Version nodes)
+                matching_nodes = self._find_matching_component_nodes(component)
+
+                # Aggregate vulnerability data across all versions of the component
+                total_vulns = 0
+                max_cvss = 0.0
+                vulnerable_versions = []
+
+                for node_id, node in matching_nodes:
+                    node_type = node.get("type", "")
+
+                    if node_type == "Version":
+                        # Version nodes contain vulnerability data directly
+                        vuln_count = node.get("vulnerability_count", 0)
+                        is_vulnerable = node.get("is_vulnerable", False)
+                        cvss_score = node.get("max_cvss_score", 0)
+
+                        if vuln_count > 0 or is_vulnerable:
+                            total_vulns += vuln_count
+                            max_cvss = max(max_cvss, cvss_score)
+                            vulnerable_versions.append({
+                                "version_id": node_id,
+                                "vulnerabilities": vuln_count,
+                                "cvss_score": cvss_score
+                            })
+
+                if total_vulns > 0 or vulnerable_versions:
+                    component_vulns[component] = {
+                        "vulnerabilities": total_vulns,
+                        "max_cvss_score": max_cvss,
+                        "vulnerable_versions": vulnerable_versions,
+                        "blast_radius": self.calculate_blast_radius(matching_nodes[0][0]) if matching_nodes else {}
+                    }
+
+            results["structured_data"]["component_vulnerabilities"] = component_vulns
+
+        # CVE attack path analysis
+        if any(word in question_lower for word in ["attack", "path", "chain", "exploit"]):
+            attack_analysis = {}
+            for cve_id in entities.get("CVE", set()):
+                if cve_id in self.kg_nodes:
+                    paths = self.find_attack_paths(cve_id, max_depth=3)
+                    attack_analysis[cve_id] = {
+                        "attack_paths": len(paths),
+                        "max_path_length": max(len(path) for path in paths) if paths else 0,
+                        "affected_components": set()
+                    }
+
+                    # Extract affected components from paths
+                    for path in paths:
+                        for step in path:
+                            node = step.get("node", {})
+                            if node.get("type") in ["Component", "Version"]:
+                                attack_analysis[cve_id]["affected_components"].add(node.get("name", node.get("id", "")))
+
+                    attack_analysis[cve_id]["affected_components"] = list(attack_analysis[cve_id]["affected_components"])
+
+            results["structured_data"]["attack_analysis"] = attack_analysis
+
+        # Dependency analysis
+        if any(word in question_lower for word in ["depend", "supply chain", "downstream", "upstream"]):
+            dependency_analysis = {}
+            for component in entities.get("components", set()):
+                matching_nodes = self._find_matching_component_nodes(component)
+                for node_id, node in matching_nodes[:1]:  # One per component
+                    # Find dependencies (what this component depends on)
+                    dependencies = self.find_related_nodes(node_id, ["DEPENDS_ON"], max_hops=2)
+                    # Find dependents (what depends on this component)
+                    dependents_edges = [e for e in self.kg_edges if e.get("target_id") == node_id and e.get("type") == "DEPENDS_ON"]
+
+                    dependency_analysis[component] = {
+                        "direct_dependencies": len(dependencies.get("DEPENDS_ON", [])),
+                        "direct_dependents": len(dependents_edges),
+                        "node_id": node_id
+                    }
+
+            results["structured_data"]["dependency_analysis"] = dependency_analysis
+
+        # SBOM analysis
+        if any(word in question_lower for word in ["sbom", "bill of materials", "inventory"]):
+            sbom_analysis = {}
+            sbom_nodes = self.kg_nodes_by_type.get("SBOM", {})
+
+            for sbom_id, sbom_node in list(sbom_nodes.items())[:5]:  # Limit to 5 SBOMs
+                # Count components in this SBOM
+                component_edges = [e for e in self.kg_edges if e.get("source_id") == sbom_id and e.get("type") == "CONTAINS_COMPONENT"]
+
+                # Count vulnerabilities across components
+                total_vulns = 0
+                max_cvss = 0
+                for edge in component_edges:
+                    comp_id = edge.get("target_id", "")
+                    comp_node = self.kg_nodes.get(comp_id, {})
+                    comp_vulns = comp_node.get("vulnerability_count", 0)
+                    comp_cvss = comp_node.get("max_cvss_score", 0)
+                    total_vulns += comp_vulns
+                    max_cvss = max(max_cvss, comp_cvss)
+
+                sbom_analysis[sbom_id] = {
+                    "component_count": len(component_edges),
+                    "total_vulnerabilities": total_vulns,
+                    "max_cvss_score": max_cvss,
+                    "metadata": {
+                        "bomFormat": sbom_node.get("bomFormat", ""),
+                        "specVersion": sbom_node.get("specVersion", "")
+                    }
+                }
+
+            results["structured_data"]["sbom_analysis"] = sbom_analysis
+
+        # General SBOM overview questions (prioritize this over generic SBOM analysis)
+        if any(word in question_lower for word in ["overview", "summary", "what", "show", "tell", "list", "all", "components", "packages"]):
+            # Always provide overview, even if other analysis was done
+                # Provide a general overview
+                overview = {
+                    "total_components": len(self.kg_nodes_by_type.get("Component", {})),
+                    "total_versions": len(self.kg_nodes_by_type.get("Version", {})),
+                    "total_ecosystems": len(self.kg_nodes_by_type.get("Ecosystem", {})),
+                    "vulnerable_count": 0,
+                    "total_vulnerabilities": 0,
+                    "highest_cvss": 0.0,
+                    "top_vulnerable_components": []
+                }
+
+                # Count vulnerabilities
+                component_vulns = {}
+                for node_id, node in self.kg_nodes_by_type.get("Version", {}).items():
+                    vuln_count = node.get("vulnerability_count", 0)
+                    cvss_score = node.get("max_cvss_score", 0)
+
+                    if vuln_count > 0:
+                        overview["vulnerable_count"] += 1
+                        overview["total_vulnerabilities"] += vuln_count
+                        overview["highest_cvss"] = max(overview["highest_cvss"], cvss_score)
+
+                        # Track by component
+                        component_name = node.get("component_id", node_id.split("@")[0] if "@" in node_id else node_id)
+                        if component_name not in component_vulns:
+                            component_vulns[component_name] = {"vulns": 0, "max_cvss": 0}
+                        component_vulns[component_name]["vulns"] += vuln_count
+                        component_vulns[component_name]["max_cvss"] = max(component_vulns[component_name]["max_cvss"], cvss_score)
+
+                # Get top vulnerable components
+                top_vulns = sorted(component_vulns.items(), key=lambda x: (x[1]["vulns"], x[1]["max_cvss"]), reverse=True)[:5]
+                overview["top_vulnerable_components"] = [
+                    {"component": comp, "vulnerabilities": data["vulns"], "max_cvss": data["max_cvss"]}
+                    for comp, data in top_vulns
+                ]
+
+                results["structured_data"]["sbom_overview"] = overview
+
+        # Fallback: if components were detected but no specific analysis was triggered,
+        # provide basic component information
+        if entities.get("components") and not results["structured_data"]:
+            component_info = {}
+            for component in entities.get("components", set()):
+                matching_nodes = self._find_matching_component_nodes(component)
+
+                # Get basic info about the component
+                total_vulns = 0
+                max_cvss = 0.0
+                versions = []
+
+                for node_id, node in matching_nodes:
+                    node_type = node.get("type", "")
+                    if node_type == "Version":
+                        vuln_count = node.get("vulnerability_count", 0)
+                        cvss_score = node.get("max_cvss_score", 0)
+                        is_vulnerable = node.get("is_vulnerable", False)
+
+                        total_vulns += vuln_count
+                        max_cvss = max(max_cvss, cvss_score)
+
+                        versions.append({
+                            "version_id": node_id,
+                            "vulnerabilities": vuln_count,
+                            "cvss_score": cvss_score,
+                            "is_vulnerable": is_vulnerable
+                        })
+
+                if matching_nodes:
+                    component_info[component] = {
+                        "total_versions": len([n for n in matching_nodes if n[1].get("type") == "Version"]),
+                        "total_vulnerabilities": total_vulns,
+                        "max_cvss_score": max_cvss,
+                        "versions": versions[:5]  # Limit to top 5 versions
+                    }
+
+            if component_info:
+                results["structured_data"]["component_info"] = component_info
+
+        return results
+
+    def _find_matching_component_nodes(self, component_name: str) -> List[Tuple[str, Dict]]:
+        """Find component/version nodes matching a component name."""
+        matching_nodes = []
+
+        # Search in Component nodes
+        for node_id, node in self.kg_nodes_by_type.get("Component", {}).items():
+            if component_name.lower() in node.get("name", "").lower():
+                matching_nodes.append((node_id, node))
+
+        # Search in Version nodes
+        for node_id, node in self.kg_nodes_by_type.get("Version", {}).items():
+            if component_name.lower() in node.get("component_id", "").lower() or component_name.lower() in node_id.lower():
+                matching_nodes.append((node_id, node))
+
+        return matching_nodes
+
+    def query_hybrid(self, question: str, top_k: int = 3, use_kg: bool = True) -> Dict[str, Any]:
+        """Hybrid query combining document retrieval and knowledge graph analysis.
+
+        Args:
+            question: The user's question
+            top_k: Number of documents to retrieve
+            use_kg: Whether to include knowledge graph analysis
+
+        Returns:
+            Combined results from document retrieval and KG analysis
+        """
+        results = {
+            "question": question,
+            "document_results": {},
+            "kg_results": {},
+            "hybrid_answer": ""
+        }
+
+        # Document retrieval
+        if self.documents:
+            doc_results = self.query(question, top_k=top_k)
+            results["document_results"] = {
+                "retrieved_documents": doc_results.get("retrieved_documents", []),
+                "similarities": doc_results.get("similarities", []),
+                "answer": doc_results.get("answer", "")
+            }
+
+        # Knowledge graph analysis
+        if use_kg and hasattr(self, 'kg_nodes'):
+            kg_results = self.query_knowledge_graph(question)
+            results["kg_results"] = kg_results
+
+        # Combine insights for hybrid answer
+        hybrid_insights = []
+
+        # Add document-based insights
+        if results["document_results"].get("answer"):
+            hybrid_insights.append("Document Analysis: " + results["document_results"]["answer"][:200] + "...")
+
+        # Add KG-based insights
+        if results["kg_results"].get("structured_data"):
+            kg_data = results["kg_results"]["structured_data"]
+
+            if "component_vulnerabilities" in kg_data:
+                comp_vulns = kg_data["component_vulnerabilities"]
+                if comp_vulns:
+                    vuln_summary = []
+                    for comp, data in comp_vulns.items():
+                        vuln_count = data.get("vulnerabilities", 0)
+                        risk_score = data.get("blast_radius", {}).get("risk_score", 0)
+                        vuln_summary.append(f"{comp}: {vuln_count} vulns (risk: {risk_score:.1f})")
+                    hybrid_insights.append("Vulnerability Analysis: " + "; ".join(vuln_summary))
+
+            if "attack_analysis" in kg_data:
+                attack_data = kg_data["attack_analysis"]
+                if attack_data:
+                    attack_summary = []
+                    for cve, data in attack_data.items():
+                        path_count = data.get("attack_paths", 0)
+                        attack_summary.append(f"{cve}: {path_count} attack paths")
+                    hybrid_insights.append("Attack Path Analysis: " + "; ".join(attack_summary))
+
+        results["hybrid_answer"] = " | ".join(hybrid_insights) if hybrid_insights else "No specific insights found."
+
+        return results
+
+    def query(self, question: str, top_k: int = 3, output_file: Optional[str] = None) -> Dict:
+        """Complete RAG pipeline: retrieve relevant docs and generate response
+        Args:
+            question: The user's question
+            top_k: Number of documents to retrieve for context
+            output_file: Optional path to markdown file for streaming output
+
+        Returns:
+            Dictionary containing question, answer, retrieved documents, and similarities
+        """
+        print(f"\n{'='*50}")
+        print(f"RAG Query: {question}")
+        print(f"{'='*50}")
+
+        try:
+            # Step 1: Retrieve relevant documents
+            retrieved_docs = self.retrieve_documents(question, top_k)
+
+            if not retrieved_docs:
+                return {
+                    "question": question,
+                    "answer": "No documents found in knowledge base.",
+                    "retrieved_documents": [],
+                    "similarities": []
+                }
+
+            # Step 2: Extract documents and similarities
+            context_docs = [doc for doc, _ in retrieved_docs]
+            similarities = [sim for _, sim in retrieved_docs]
+
+            # Step 3: Generate response
+            answer = self.generate_response(question, context_docs, output_file)
+
+            return {
+                "question": question,
+                "answer": answer,
+                "retrieved_documents": context_docs,
+                "similarities": similarities
+            }
+
+        except KeyboardInterrupt:
+            print("\n")
+            print("Query processing interrupted by user")
+            raise
+        except Exception as e:
+            print(f"Error processing query: {e}")
+            return {
+                "question": question,
+                "answer": f"Error processing query: {e}",
+                "retrieved_documents": [],
+                "similarities": []
+            }
+
+    def query_to_markdown(self, question: str, output_file: str, top_k: int = 3) -> str:
+        """Convenience method to query and save directly to markdown
+
+        Args:
+            question: The user's question
+            output_file: Path to markdown file for output
+            top_k: Number of documents to retrieve for context
+
+        Returns:
+            The generated answer text
+        """
+        try:
+            result = self.query(question, top_k=top_k, output_file=output_file)
+            return result["answer"]
+        except Exception as e:
+            print(f"Error in query_to_markdown: {e}")
+            raise
+
+    def load_knowledge_graph(self, graph_data: Dict[str, Any]):
+        """Loads a pre-built knowledge graph into the RAG system.
+
+        Args:
+            graph_data: A dictionary containing 'nodes' and 'edges' of the knowledge graph.
+        """
+        self.kg_nodes = {node["id"]: node for node in graph_data.get("nodes", [])}
+        self.kg_edges = graph_data.get("edges", [])
+
+        # Build node type indices for faster lookups
+        self.kg_nodes_by_type = defaultdict(dict)
+        for node_id, node in self.kg_nodes.items():
+            node_type = node.get("type", "unknown")
+            self.kg_nodes_by_type[node_type][node_id] = node
+
+        # Build edge indices for graph traversal
+        self.kg_edges_by_source = defaultdict(list)
+        self.kg_edges_by_target = defaultdict(list)
+        for edge in self.kg_edges:
+            source_id = edge.get("source_id")
+            target_id = edge.get("target_id")
+            if source_id:
+                self.kg_edges_by_source[source_id].append(edge)
+            if target_id:
+                self.kg_edges_by_target[target_id].append(edge)
+
+        print(f"Loaded knowledge graph with {len(self.kg_nodes)} nodes and {len(self.kg_edges)} edges.")
+        print(f"Node types: {list(self.kg_nodes_by_type.keys())}")
+
+    def extract_entities(self, text: str) -> Dict[str, Set[str]]:
+        """Extract cybersecurity entities from text using pattern matching.
+
+        Args:
+            text: Input text to extract entities from
+
+        Returns:
+            Dictionary mapping entity types to sets of found entities
+        """
+        entities = {
+            "CVE": set(),
+            "CWE": set(),
+            "CAPEC": set(),
+            "components": set(),
+            "versions": set(),
+            "ecosystems": set()
+        }
+
+        # CVE pattern: CVE-YYYY-NNNN
+        cve_pattern = r'CVE-\d{4}-\d{4,7}'
+        entities["CVE"].update(re.findall(cve_pattern, text, re.IGNORECASE))
+
+        # CWE pattern: CWE-NNN
+        cwe_pattern = r'CWE-\d{1,4}'
+        entities["CWE"].update(re.findall(cwe_pattern, text, re.IGNORECASE))
+
+        # CAPEC pattern: CAPEC-NNN
+        capec_pattern = r'CAPEC-\d{1,4}'
+        entities["CAPEC"].update(re.findall(capec_pattern, text, re.IGNORECASE))
+
+        # Component patterns (common package names and patterns)
+        component_patterns = [
+            r'\b(?:flask|django|express|react|angular|vue|spring|junit|log4j|jackson|commons|requests|urllib3|numpy|pandas|tensorflow|pytorch|kubernetes|docker|nginx|apache|openssl|cryptography|jwt|jsonwebtoken|certifi|idna|charset-normalizer|cyclonedx|packageurl|license-expression|sortedcontainers|pytest|sphinx|defusedxml|boolean)\b',
+            r'\b[a-z][a-z0-9-]*[a-z0-9]\b(?=\s*(?:version|v\d|\d+\.\d+|@\d+\.\d+))',  # component followed by version
+            r'pkg:[a-z]+/[a-zA-Z0-9._-]+(?:/[a-zA-Z0-9._-]+)*',  # PURL patterns
+            r'\b[a-z][a-z0-9._-]*[a-z0-9]\b(?=\s+(?:vulnerabilit|cve|security|dependency))',  # components mentioned with security terms
+        ]
+
+        for pattern in component_patterns:
+            matches = re.findall(pattern, text, re.IGNORECASE)
+            entities["components"].update(matches)
+
+        # Also extract components from any existing knowledge graph node names
+        if hasattr(self, 'kg_nodes_by_type'):
+            # Look for component names mentioned in the text
+            component_nodes = self.kg_nodes_by_type.get("Component", {})
+            version_nodes = self.kg_nodes_by_type.get("Version", {})
+
+            for node_id, node in component_nodes.items():
+                component_name = node.get("name", "")
+                if component_name and component_name.lower() in text.lower():
+                    entities["components"].add(component_name.lower())
+
+            for node_id, node in version_nodes.items():
+                component_id = node.get("component_id", "")
+                if component_id and any(part.lower() in text.lower() for part in component_id.split("/")[-1:]):
+                    entities["components"].add(component_id.split("/")[-1].lower())
+
+        # Version patterns
+        version_pattern = r'\b\d+\.\d+(?:\.\d+)*(?:-[a-zA-Z0-9]+)*\b'
+        entities["versions"].update(re.findall(version_pattern, text))
+
+        # Ecosystem patterns
+        ecosystem_pattern = r'\b(?:npm|pypi|maven|nuget|cargo|golang|composer|rubygems|conda|docker)\b'
+        entities["ecosystems"].update(re.findall(ecosystem_pattern, text, re.IGNORECASE))
+
+        # Clean up and validate entities
+        return self._validate_extracted_entities(entities)
+
+
+        """Find nodes related to a given node through specified relationship types.
+
+        Args:
+            node_id: Starting node ID
+            relationship_types: List of relationship types to follow (None for all)
+            max_hops: Maximum number of hops to traverse
+
+        Returns:
+            Dictionary mapping relationship types to lists of related nodes
+        """
+        if not hasattr(self, 'kg_edges_by_source'):
+            return {}
+
+        related = defaultdict(list)
+        visited = set()
+        queue = [(node_id, 0)]  # (node_id, hop_count)
+
+        while queue:
+            current_node, hop_count = queue.pop(0)
+
+            if current_node in visited or hop_count >= max_hops:
+                continue
+
+            visited.add(current_node)
+
+            # Find outgoing edges
+            for edge in self.kg_edges_by_source.get(current_node, []):
+                edge_type = edge.get("type", "")
+                target_id = edge.get("target_id", "")
+
+                if relationship_types is None or edge_type in relationship_types:
+                    target_node = self.kg_nodes.get(target_id)
+                    if target_node:
+                        related[edge_type].append({
+                            "node": target_node,
+                            "edge": edge,
+                            "hop_count": hop_count + 1
+                        })
+
+                        # Add to queue for further exploration
+                        if hop_count + 1 < max_hops:
+                            queue.append((target_id, hop_count + 1))
+
+        return dict(related)

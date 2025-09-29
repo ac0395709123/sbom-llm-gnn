@@ -1,0 +1,46 @@
+# vscode
+.vscode/
+
+# DS_Store
+.DS_Store
+
+# cursor
+.cursorignore
+.cursor/
+
+# claude
+.claude/
+CLAUDE.md
+
+# tests
+__pycache__/
+.coverage
+coverage.xml
+
+# uv
+uv.lock
+.venv/
+
+# .pytest_cache
+.pytest_cache/
+
+# ruff
+.ruff_cache/
+
+# .env
+.env
+
+# .envrc
+.envrc
+
+# egg-info
+*.egg-info/
+
+# Data and output directories
+data/
+outputs/
+out/
+test_results/
+
+# Paper drafts
+# paper.tex
